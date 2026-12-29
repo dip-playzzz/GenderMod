@@ -30,13 +30,19 @@ public:
     std::string skinColor = "#FFE8B88A";   // used when skin sampling is off or fails
     float opacity = 1.0f;
 
+    // How the parts are drawn. The parts are not lit by the game, so Auto Brightness dims them
+    // at night and in rain using the sky's fog color; Color Brightness is a manual multiplier.
+    int material = 0;                   // 0 opaque (selection box), 1 translucent (selection overlay)
+    bool autoBrightness = true;
+    float colorBrightness = 1.0f;
+
     // Shape (Size always applies; the rest only in the Custom preset)
     float sizeScale = 1.0f;
     float widthScale = 1.0f;
     float heightScale = 1.0f;
     float depthScale = 1.0f;
-    int spacing = 15;                   // hundredths of a block, centre to centre
-    int heightPercent = 66;             // % of player height
+    int spacing = 19;                   // hundredths of a block, centre to centre
+    int heightPercent = 64;             // % of player height
 
     // Physics
     bool physics = true;
@@ -51,7 +57,7 @@ public:
     // Rendering tests, for when nothing is visible. Try them one at a time.
     bool debugBright = false;     // solid bright magenta parts, ignores skin colors
     int debugPrimitive = 0;       // 0 triangles, 1 quads
-    int debugMaterial = 0;        // 0 selection overlay, 1 selection box
+    // (material is now a normal setting above)
 
 private:
     bool m_subscribed = false;

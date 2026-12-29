@@ -292,9 +292,13 @@ constexpr int kFaces[6][4] = {{1, 3, 7, 5}, {0, 4, 6, 2}, {2, 6, 7, 3},
 constexpr float kShade[6] = {0.85f, 0.85f, 1.00f, 0.60f, 0.90f, 0.75f};
 constexpr int kFrontFace = 4;   // +forward
 
+float g_brightness = 1.0f;   // final color multiplier for this frame
+float g_ambient = 1.0f;      // smoothed sky brightness estimate, 0.25 (night) .. 1 (day)
+
 inline void setColor(void* tess, std::uint32_t argb, float shade, float opacity) {
-    s_tessColor(tess, ((argb >> 16) & 0xFF) / 255.0f * shade, ((argb >> 8) & 0xFF) / 255.0f * shade,
-                (argb & 0xFF) / 255.0f * shade, ((argb >> 24) & 0xFF) / 255.0f * opacity);
+    const float k = shade * g_brightness;
+    s_tessColor(tess, ((argb >> 16) & 0xFF) / 255.0f * k, ((argb >> 8) & 0xFF) / 255.0f * k,
+                (argb & 0xFF) / 255.0f * k, ((argb >> 24) & 0xFF) / 255.0f * opacity);
 }
 
 int g_primitive = kPrimitiveTriangles;
@@ -352,7 +356,7 @@ void emitPart(void* tess, const Part& p, float opacity) {
 // Builds the parts for one player and appends them to `out`.
 void collectParts(void* actor, bool isLocal, double now, const Vec3& cam, std::vector<Part>& out) {
     bedrocktools::sdk::AABB aabb;
-    if (!readAABB(actor, aabb)) { ++s_stats.skipAabb; return; }
+    if (!readAABB(actor, aabb)) { if (g_diag.load(std::memory_order_relaxed)) ++s_stats.skipAabb; return; }
 
     const GenderModModule& m = *g_mod;
     const Shape shape = resolveShape(m);
@@ -361,7 +365,7 @@ void collectParts(void* actor, bool isLocal, double now, const Vec3& cam, std::v
     ActorState& st = s_states[actor];
     updateState(st, target, readHeadYaw(actor), now, m, shape);
     if (m.useSkinColors) refreshSkin(st, actor, now, m.skinDetail, isLocal);
-    ++s_stats.actors;
+    if (g_diag.load(std::memory_order_relaxed)) ++s_stats.actors;
 
     constexpr float kDeg = 3.14159265f / 180.0f;
     const float yaw = st.bodyYaw * kDeg;
@@ -415,10 +419,10 @@ void flushStats(double now) {
     if (now - s_stats.windowStart < 1.0) return;
     const Stats& s = s_stats;
     diag::log("stats: frames=%u drawn=%u actors=%u parts=%u verts=%u thirdPerson=%d | skipped noLocal=%u firstPerson=%u "
-              "aabb=%u noFns=%u | skin ok=%u fail=%u | render cost avg=%.3fms max=%.3fms | primitive=%s bright=%d",
+              "aabb=%u noFns=%u | skin ok=%u fail=%u | render cost avg=%.3fms max=%.3fms | primitive=%s bright=%d ambient=%.2f brightness=%.2f",
               s.frames, s.drawn, s.actors, s.parts, s.verts, s.lastThirdPerson ? 1 : 0, s.skipNoLocal, s.skipFirstPerson,
               s.skipAabb, s.skipNoFns, s.skinOk, s.skinFail, s.drawn ? s.msSum / s.drawn : 0.0, s.msMax,
-              g_primitive == kPrimitiveQuads ? "quads" : "triangles", g_mod && g_mod->debugBright ? 1 : 0);
+              g_primitive == kPrimitiveQuads ? "quads" : "triangles", g_mod && g_mod->debugBright ? 1 : 0, g_ambient, g_brightness);
     s_stats = Stats{};
     s_stats.windowStart = now;
 }
@@ -444,15 +448,40 @@ void renderCallback(void* levelRenderer, void* screenContext) {
     if (lrp < 0x1000) { diag::logOnce("no-lrp", "render: LevelRendererPlayer pointer is null, nothing can be drawn"); return; }
     const Vec3 cam = *reinterpret_cast<Vec3*>(lrp + off::LevelRendererPlayer::mCamPos);
 
-    // Default: the filled-overlay material, falling back to the selection-box material.
-    // "Debug Material" forces the selection-box material instead.
-    void* material = reinterpret_cast<void*>(lrp + off::LevelRendererPlayer::mSelectionOverlayMaterial);
-    const char* materialName = "selection overlay";
-    if (g_mod->debugMaterial == 1 || !bedrocktools::sdk::field<void*>(material, 0)) {
+    // Opaque (default): the selection-box material. Translucent: the selection-overlay material,
+    // which blends with whatever is behind it, so low-contrast colors become hard to see.
+    void* material = nullptr;
+    const char* materialName = "selection box (opaque)";
+    if (g_mod->material == 1) {
+        material = reinterpret_cast<void*>(lrp + off::LevelRendererPlayer::mSelectionOverlayMaterial);
+        materialName = "selection overlay (translucent)";
+        if (!bedrocktools::sdk::field<void*>(material, 0)) material = nullptr;
+    }
+    if (!material) {
         material = bedrocktools::core::selectionBoxMaterial(reinterpret_cast<void*>(lrp));
-        materialName = g_mod->debugMaterial == 1 ? "selection box (forced)" : "selection box (fallback)";
+        if (g_mod->material == 1) materialName = "selection box (overlay unavailable)";
     }
     g_primitive = g_mod->debugPrimitive == 1 ? kPrimitiveQuads : kPrimitiveTriangles;
+
+    // Estimate how bright the world is from the sky's fog color (dark at night and in storms).
+    {
+        const float fr = *reinterpret_cast<float*>(lrp + off::LevelRendererPlayer::mFogColorRed);
+        const float fg = *reinterpret_cast<float*>(lrp + off::LevelRendererPlayer::mFogColorGreen);
+        const float fb = *reinterpret_cast<float*>(lrp + off::LevelRendererPlayer::mFogColorBlue);
+        float target = 1.0f;
+        if (std::isfinite(fr) && std::isfinite(fg) && std::isfinite(fb) && fr >= 0 && fg >= 0 && fb >= 0 && fr <= 2 && fg <= 2 && fb <= 2) {
+            const float lum = 0.2126f * fr + 0.7152f * fg + 0.0722f * fb;
+            target = 0.25f + 0.75f * std::clamp(lum / 0.6f, 0.0f, 1.0f);
+            diag::logOnce("fog-first", "fog color read: (%.2f %.2f %.2f) -> ambient target %.2f", fr, fg, fb, target);
+        } else {
+            diag::logOnce("fog-bad", "fog color unreadable (%.2f %.2f %.2f), brightness stays at 1", fr, fg, fb);
+        }
+        static double lastFog = 0.0;
+        const float dtFog = lastFog > 0.0 ? static_cast<float>(std::min(start - lastFog, 0.25)) : 1.0f;
+        lastFog = start;
+        g_ambient += (target - g_ambient) * (1.0f - std::exp(-dtFog * 2.0f));
+        g_brightness = g_mod->colorBrightness * (g_mod->autoBrightness ? g_ambient : 1.0f);
+    }
     if (!material) { diag::logOnce("no-material", "render: no usable material (overlay and selection box both empty)"); return; }
 
     ++s_frame;
@@ -502,9 +531,9 @@ void renderCallback(void* levelRenderer, void* screenContext) {
         diag::logOnce("render-begin", "first draw: %zu part(s), %d vertices, material=%s, cam=(%.1f %.1f %.1f). "
                       "If the log ends here the game crashed while drawing.", parts.size(), verts, materialName, cam.x, cam.y, cam.z);
         static int lastCombo = -1;
-        const int combo = g_primitive * 10 + (g_mod->debugMaterial == 1 ? 1 : 0) + (g_mod->debugBright ? 100 : 0);
+        const int combo = g_primitive * 10 + (g_mod->material == 1 ? 1 : 0) + (g_mod->debugBright ? 100 : 0);
         if (combo != lastCombo) {
-            if (lastCombo != -1) diag::log("drawing with primitive=%s material=%s bright=%d", g_primitive == kPrimitiveQuads ? "quads" : "triangles", materialName, g_mod->debugBright);
+            if (lastCombo != -1) diag::log("drawing with primitive=%s material=%s debugBright=%d", g_primitive == kPrimitiveQuads ? "quads" : "triangles", materialName, g_mod->debugBright);
             lastCombo = combo;
         }
 
@@ -569,9 +598,10 @@ void dumpReport(const GenderModModule& m) {
     sig("NormalTick", SignatureId::NormalTick);
     diag::log("  local player pointer: %s", g_localPlayer ? "set" : "NOT SET (no player tick seen yet)");
     diag::log("  module enabled: %s, actors tracked: %zu", m.enabled ? "yes" : "no", s_states.size());
-    diag::log("  settings: preset=%s showSelf=%d showOthers=%d skinColors=%d detail=%d physics=%d size=%.2f opacity=%.2f",
+    diag::log("  settings: preset=%s showSelf=%d showOthers=%d skinColors=%d detail=%d physics=%d size=%.2f opacity=%.2f "
+              "material=%d autoBrightness=%d brightness=%.2f",
               kPresets[std::clamp(m.preset, 0, static_cast<int>(PresetCount) - 1)].name, m.showSelf, m.showOthers,
-              m.useSkinColors, m.skinDetail, m.physics, m.sizeScale, m.opacity);
+              m.useSkinColors, m.skinDetail, m.physics, m.sizeScale, m.opacity, m.material, m.autoBrightness, m.colorBrightness);
     diag::log("---------------------------");
 }
 
@@ -654,9 +684,12 @@ void GenderModModule::loadConfig(const nlohmann::json& j) {
     get("diagnostics", diagnostics);
     get("debugBright", debugBright);
     parseRadio(j, "debugPrimitive", 1, debugPrimitive);
-    parseRadio(j, "debugMaterial", 1, debugMaterial);
+    parseRadio(j, "material", 1, material);
+    get("autoBrightness", autoBrightness);
+    get("colorBrightness", colorBrightness);
 
     opacity = std::clamp(opacity, 0.05f, 1.0f);
+    colorBrightness = std::clamp(colorBrightness, 0.0f, 1.0f);
     sizeScale = std::clamp(sizeScale, 0.1f, 5.0f);
     widthScale = std::clamp(widthScale, 0.1f, 5.0f);
     heightScale = std::clamp(heightScale, 0.1f, 5.0f);
@@ -703,5 +736,7 @@ void GenderModModule::saveConfig(nlohmann::json& j) {
     j["diagnostics"] = diagnostics;
     j["debugBright"] = debugBright;
     j["debugPrimitive"] = std::to_string(debugPrimitive) + ",Triangles,Quads";
-    j["debugMaterial"] = std::to_string(debugMaterial) + ",Selection overlay,Selection box";
+    j["material"] = std::to_string(material) + ",Opaque,Translucent";
+    j["autoBrightness"] = autoBrightness;
+    j["colorBrightness"] = colorBrightness;
 }
