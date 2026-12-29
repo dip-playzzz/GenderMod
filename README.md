@@ -25,6 +25,7 @@ Everything shows up under **Gender Mod** in the LeviLauncher mod menu.
 | Width / Height / Depth Scale, Spacing, Height Percent | Shape controls, **Custom preset only** |
 | Physics (+ Spring, Damping, Bounce, Sway Strength) | Spring physics on or off, and how it moves |
 | Diagnostics | Writes per-second render statistics to the log |
+| Debug Bright / Primitive / Material | Rendering tests, see below |
 
 ## How the skin matching works
 
@@ -71,7 +72,20 @@ the mod is loaded and hooked.
 ## Known limits
 
 - Parts are shaded boxes, not a real model, and the body direction is estimated from the head direction.
-- If nothing renders, set `kPrimitiveTriangles` to `1` in `src/modules/visual/gendermod.cpp`.
+- If nothing is visible, use the rendering tests below (no rebuild needed).
+
+## If you can't see the parts
+
+The log shows whether the mod is *submitting* geometry (`drawn=`, `parts=`, `verts=` in the
+statistics lines). If those are non-zero but nothing is visible, try these in the mod menu, one at a time,
+in third person:
+
+1. **Debug Bright** on: solid bright magenta parts. If they appear, rendering works and the
+   skin colors were simply too close to the clothing, so try Size Scale 2 or a different skin.
+2. **Debug Primitive** = Quads (the other way the game accepts vertices).
+3. **Debug Material** = Selection box (the material the hitbox outlines use).
+
+Each change is logged, so the log shows which combination was active. Tell me which one works.
 
 ## Building
 

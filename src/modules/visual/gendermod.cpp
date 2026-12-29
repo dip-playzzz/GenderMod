@@ -39,7 +39,9 @@ typedef void (*MeshHelpers_renderMeshImmediately_t)(void*, void*, void*, char*);
 typedef bool (*Actor_isPlayer_t)(void*);
 typedef bool (*Actor_isInvisible_t)(void*);
 
-// If nothing shows up in game, try 1 (quad list) here. 2 = triangle list.
+// Primitive modes understood by the tessellator: 1 = quad list, 2 = triangle list.
+// The menu's "Debug Primitive" setting switches between them at runtime.
+constexpr int kPrimitiveQuads = 1;
 constexpr int kPrimitiveTriangles = 2;
 constexpr int kMobActorType = 0x100;
 
@@ -295,15 +297,25 @@ inline void setColor(void* tess, std::uint32_t argb, float shade, float opacity)
                 (argb & 0xFF) / 255.0f * shade, ((argb >> 24) & 0xFF) / 255.0f * opacity);
 }
 
-// Emits a quad as triangles, both windings, so it renders whether or not the material culls.
+int g_primitive = kPrimitiveTriangles;
+
+// Vertices one quad takes, drawn double-sided (both windings) so it renders whether or not
+// the material culls back faces.
+inline int verticesPerQuad() { return g_primitive == kPrimitiveQuads ? 8 : 12; }
+
 inline void emitQuad(void* tess, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d) {
     const Vec3* q[4] = {&a, &b, &c, &d};
+    if (g_primitive == kPrimitiveQuads) {
+        static constexpr int order[8] = {0, 1, 2, 3, 3, 2, 1, 0};
+        for (int t = 0; t < 8; ++t) s_tessVertex(tess, q[order[t]]->x, q[order[t]]->y, q[order[t]]->z);
+        return;
+    }
     static constexpr int tri[12] = {0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2};
     for (int t = 0; t < 12; ++t) s_tessVertex(tess, q[tri[t]]->x, q[tri[t]]->y, q[tri[t]]->z);
 }
 
 int vertexCount(const Part& p) {
-    return 12 * ((p.cellsPerSide > 0 ? p.cellsPerSide * p.cellsPerSide : 1) + 5);
+    return verticesPerQuad() * ((p.cellsPerSide > 0 ? p.cellsPerSide * p.cellsPerSide : 1) + 5);
 }
 
 void emitPart(void* tess, const Part& p, float opacity) {
@@ -362,7 +374,7 @@ void collectParts(void* actor, bool isLocal, double now, const Vec3& cam, std::v
     const float half = shape.spacing * 0.5f;
     const float baseFwd = 0.125f + shape.hd - 0.02f;     // slightly embedded in the torso
 
-    const bool useSkin = m.useSkinColors && st.skinOk;
+    const bool useSkin = m.useSkinColors && st.skinOk && !m.debugBright;
     const int n = useSkin ? detailCells(m.skinDetail) : 0;
 
     for (int side = 0; side < 2; ++side) {
@@ -391,7 +403,7 @@ void collectParts(void* actor, bool isLocal, double now, const Vec3& cam, std::v
                     part.cells = patch.cell;
                 }
             } else {
-                part.color = g_colorArgb;
+                part.color = m.debugBright ? 0xFFFF00FFu : g_colorArgb;
             }
             out.push_back(part);
         }
@@ -403,9 +415,10 @@ void flushStats(double now) {
     if (now - s_stats.windowStart < 1.0) return;
     const Stats& s = s_stats;
     diag::log("stats: frames=%u drawn=%u actors=%u parts=%u verts=%u thirdPerson=%d | skipped noLocal=%u firstPerson=%u "
-              "aabb=%u noFns=%u | skin ok=%u fail=%u | render cost avg=%.3fms max=%.3fms",
+              "aabb=%u noFns=%u | skin ok=%u fail=%u | render cost avg=%.3fms max=%.3fms | primitive=%s bright=%d",
               s.frames, s.drawn, s.actors, s.parts, s.verts, s.lastThirdPerson ? 1 : 0, s.skipNoLocal, s.skipFirstPerson,
-              s.skipAabb, s.skipNoFns, s.skinOk, s.skinFail, s.drawn ? s.msSum / s.drawn : 0.0, s.msMax);
+              s.skipAabb, s.skipNoFns, s.skinOk, s.skinFail, s.drawn ? s.msSum / s.drawn : 0.0, s.msMax,
+              g_primitive == kPrimitiveQuads ? "quads" : "triangles", g_mod && g_mod->debugBright ? 1 : 0);
     s_stats = Stats{};
     s_stats.windowStart = now;
 }
@@ -431,13 +444,15 @@ void renderCallback(void* levelRenderer, void* screenContext) {
     if (lrp < 0x1000) { diag::logOnce("no-lrp", "render: LevelRendererPlayer pointer is null, nothing can be drawn"); return; }
     const Vec3 cam = *reinterpret_cast<Vec3*>(lrp + off::LevelRendererPlayer::mCamPos);
 
-    // Prefer the filled-overlay material; fall back to the selection-box material.
+    // Default: the filled-overlay material, falling back to the selection-box material.
+    // "Debug Material" forces the selection-box material instead.
     void* material = reinterpret_cast<void*>(lrp + off::LevelRendererPlayer::mSelectionOverlayMaterial);
     const char* materialName = "selection overlay";
-    if (!bedrocktools::sdk::field<void*>(material, 0)) {
+    if (g_mod->debugMaterial == 1 || !bedrocktools::sdk::field<void*>(material, 0)) {
         material = bedrocktools::core::selectionBoxMaterial(reinterpret_cast<void*>(lrp));
-        materialName = "selection box (fallback)";
+        materialName = g_mod->debugMaterial == 1 ? "selection box (forced)" : "selection box (fallback)";
     }
+    g_primitive = g_mod->debugPrimitive == 1 ? kPrimitiveQuads : kPrimitiveTriangles;
     if (!material) { diag::logOnce("no-material", "render: no usable material (overlay and selection box both empty)"); return; }
 
     ++s_frame;
@@ -486,8 +501,14 @@ void renderCallback(void* levelRenderer, void* screenContext) {
 
         diag::logOnce("render-begin", "first draw: %zu part(s), %d vertices, material=%s, cam=(%.1f %.1f %.1f). "
                       "If the log ends here the game crashed while drawing.", parts.size(), verts, materialName, cam.x, cam.y, cam.z);
+        static int lastCombo = -1;
+        const int combo = g_primitive * 10 + (g_mod->debugMaterial == 1 ? 1 : 0) + (g_mod->debugBright ? 100 : 0);
+        if (combo != lastCombo) {
+            if (lastCombo != -1) diag::log("drawing with primitive=%s material=%s bright=%d", g_primitive == kPrimitiveQuads ? "quads" : "triangles", materialName, g_mod->debugBright);
+            lastCombo = combo;
+        }
 
-        s_tessBegin(tess, nullptr, kPrimitiveTriangles, verts, 0);
+        s_tessBegin(tess, nullptr, g_primitive, verts, 0);
         for (const Part& p : parts) emitPart(tess, p, g_mod->opacity);
         alignas(8) char meshData[bedrocktools::sdk::offsets::OverlayMesh::RenderMeshDataSize]{};
         s_renderMesh(screenContext, tess, material, meshData);
@@ -631,6 +652,9 @@ void GenderModModule::loadConfig(const nlohmann::json& j) {
     get("physicsBounceStrength", physicsBounceStrength);
     get("physicsSwayStrength", physicsSwayStrength);
     get("diagnostics", diagnostics);
+    get("debugBright", debugBright);
+    parseRadio(j, "debugPrimitive", 1, debugPrimitive);
+    parseRadio(j, "debugMaterial", 1, debugMaterial);
 
     opacity = std::clamp(opacity, 0.05f, 1.0f);
     sizeScale = std::clamp(sizeScale, 0.1f, 5.0f);
@@ -677,4 +701,7 @@ void GenderModModule::saveConfig(nlohmann::json& j) {
     j["physicsBounceStrength"] = physicsBounceStrength;
     j["physicsSwayStrength"] = physicsSwayStrength;
     j["diagnostics"] = diagnostics;
+    j["debugBright"] = debugBright;
+    j["debugPrimitive"] = std::to_string(debugPrimitive) + ",Triangles,Quads";
+    j["debugMaterial"] = std::to_string(debugMaterial) + ",Selection overlay,Selection box";
 }

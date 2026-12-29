@@ -48,6 +48,11 @@ public:
     // Writes per-second statistics to the log while on
     bool diagnostics = false;
 
+    // Rendering tests, for when nothing is visible. Try them one at a time.
+    bool debugBright = false;     // solid bright magenta parts, ignores skin colors
+    int debugPrimitive = 0;       // 0 triangles, 1 quads
+    int debugMaterial = 0;        // 0 selection overlay, 1 selection box
+
 private:
     bool m_subscribed = false;
 };
