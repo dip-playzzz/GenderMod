@@ -1,10 +1,12 @@
 #include "Runtime.hpp"
+#include "Diag.hpp"
 #include "GameHooks.hpp"
 #include "config/ConfigManager.hpp"
 #include "launcher/ModuleMenu.hpp"
 #include "modules/ModuleRegistry.hpp"
 #include "core/memory/Hooks.hpp"
 #include <bedrocktools/events/EventBus.hpp>
+#include <bedrocktools/Version.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <pl/Input.hpp>
 #include <atomic>
@@ -38,7 +40,8 @@ private:
 
 void* dlopenDetour(const char* filename, int flags) {
     void* handle = dlopenOriginal ? dlopenOriginal(filename, flags) : nullptr;
-    if (handle && filename && std::strstr(filename, "libminecraftpe.so") && !resolvingFromDlopen) {
+    if (handle && filename && !(flags & RTLD_NOLOAD) && !resolvingFromDlopen
+        && std::strstr(filename, "libminecraftpe.so")) {
         Runtime::get().minecraftLoaded();
     }
     return handle;
@@ -65,8 +68,9 @@ bool Runtime::launcherContext() const {
     const auto size = read(fd, command, sizeof(command) - 1);
     close(fd);
     if (size <= 0) return false;
-    return std::strcmp(command, "org.levimc.launcher") == 0
-        || std::strcmp(command, "org.levimc.launcher:minecraft") == 0
+    // Accept the launcher itself, its ":minecraft" process, forks/variants under org.levimc.*,
+    // and the stock game package. Anything else is a helper process and stays idle.
+    return std::strncmp(command, "org.levimc.", 11) == 0
         || std::strcmp(command, "com.mojang.minecraftpe") == 0;
 }
 
@@ -74,8 +78,10 @@ bool Runtime::resolveSignatures() {
     std::lock_guard lock(resolveMutex);
     if (resolved.load(std::memory_order_acquire)) return true;
     ResolveGuard guard;
+    gendermod::diag::log("scanning libminecraftpe.so for signatures...");
     const bool ok = bedrocktools::memory::resolveAll("libminecraftpe.so");
     resolved.store(ok, std::memory_order_release);
+    gendermod::diag::log("signature scan: %s", ok ? "at least one signature matched" : "NOTHING matched (game version not supported by this build)");
     return ok;
 }
 
@@ -105,28 +111,51 @@ void Runtime::wireEvents() {
 bool Runtime::install() {
     std::lock_guard lock(installMutex);
     if (installed.load(std::memory_order_acquire)) return true;
-    if (!resolved.load(std::memory_order_acquire) && !resolveSignatures()) return false;
-    if (!gamehooks::install()) return false;
+    gendermod::diag::log("install: start");
+    if (!resolved.load(std::memory_order_acquire) && !resolveSignatures()) {
+        gendermod::diag::log("install: ABORTED, signatures could not be resolved. No menu will appear. This usually means the game version is not supported.");
+        return false;
+    }
+    if (!gamehooks::install()) {
+        gendermod::diag::log("install: ABORTED, a required game hook failed (see the lines above). No menu will appear.");
+        return false;
+    }
     registerAllModules();
+    gendermod::diag::log("install: %zu module(s) registered", ModuleRegistry::get().modules().size());
     wireEvents();
     ModuleRegistry::get().initialize();
+    gendermod::diag::log("install: modules initialized");
     bedrocktools::config::ConfigManager::get().load();
+    gendermod::diag::log("install: config loaded");
     registerModulesWithLauncher();
+    gendermod::diag::log("install: menu registration finished, startup complete");
     installed.store(true, std::memory_order_release);
     return true;
 }
 
 void Runtime::minecraftLoaded() {
+    gendermod::diag::log("libminecraftpe.so finished loading");
     if (!resolveSignatures()) return;
     if (enabled.load(std::memory_order_acquire)) install();
 }
 
 bool Runtime::load(pl::mod::ModContext& context) {
     mModId = context.id();
+    gendermod::diag::init(context.configDir());
+    char cmdline[128]{};
+    if (int fd = open("/proc/self/cmdline", O_RDONLY); fd >= 0) {
+        read(fd, cmdline, sizeof(cmdline) - 1);
+        close(fd);
+    }
+    gendermod::diag::log("%s v%s by %s loading (mod id '%s')", std::string(bedrocktools::Name).c_str(),
+        std::string(bedrocktools::Version).c_str(), std::string(bedrocktools::Author).c_str(), mModId.c_str());
+    gendermod::diag::log("process: '%s', launcher context: %s", cmdline, launcherContext() ? "yes" : "NO (mod will stay idle)");
+    gendermod::diag::log("config dir: %s", context.configDir().string().c_str());
     mResourceDirectory = context.resourceDir();
     bedrocktools::config::ConfigManager::get().setConfigPath((context.configDir() / "config.json").string());
     if (!launcherContext()) return true;
     void* minecraft = dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD);
+    gendermod::diag::log("libminecraftpe.so already loaded at mod load: %s", minecraft ? "yes" : "no (will wait for it)");
     if (minecraft) {
         resolveSignatures();
         dlclose(minecraft);
@@ -136,16 +165,24 @@ bool Runtime::load(pl::mod::ModContext& context) {
     if (!libdl) return true;
     void* symbol = reinterpret_cast<void*>(bedrocktools::hooks::symbol(libdl, "dlopen"));
     if (symbol) dlopenHook = bedrocktools::hooks::install(symbol, reinterpret_cast<void*>(dlopenDetour), reinterpret_cast<void**>(&dlopenOriginal));
+    gendermod::diag::log("dlopen watcher (waits for the game library): %s", dlopenHook ? "installed" : "FAILED, startup may never trigger");
     bedrocktools::hooks::closeLibrary(libdl);
     return true;
 }
 
 bool Runtime::enable(pl::mod::ModContext&) {
+    gendermod::diag::log("enable() called by the launcher");
     enabled.store(true, std::memory_order_release);
-    if (!launcherContext()) return true;
+    if (!launcherContext()) {
+        gendermod::diag::log("enable(): not a launcher process, staying idle");
+        return true;
+    }
     if (!resolved.load(std::memory_order_acquire)) {
         void* minecraft = dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD);
-        if (!minecraft) return true;
+        if (!minecraft) {
+            gendermod::diag::log("enable(): game library not loaded yet, waiting for it");
+            return true;
+        }
         resolveSignatures();
         dlclose(minecraft);
     }
@@ -154,12 +191,14 @@ bool Runtime::enable(pl::mod::ModContext&) {
 }
 
 bool Runtime::disable(pl::mod::ModContext&) {
+    gendermod::diag::log("disable() called by the launcher");
     enabled.store(false, std::memory_order_release);
     bedrocktools::config::ConfigManager::get().flush();
     return true;
 }
 
 bool Runtime::unload(pl::mod::ModContext&) {
+    gendermod::diag::log("unload() called by the launcher");
     enabled.store(false, std::memory_order_release);
     bedrocktools::config::ConfigManager::get().flush();
     return true;

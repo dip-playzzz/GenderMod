@@ -5,11 +5,11 @@
 
 namespace bedrocktools {
 
-inline constexpr std::string_view Name = "FemaleBody";
+inline constexpr std::string_view Name = "GenderMod";
 inline constexpr std::string_view Author = "dip-playzzz";
-inline constexpr std::string_view Description = "Customizable body model with bounce physics for Minecraft Bedrock (visual only).";
-inline constexpr std::string_view Version = "0.1.0";
+inline constexpr std::string_view Description = "Customizable skin-matched body model with bounce physics for Minecraft Bedrock (visual only).";
+inline constexpr std::string_view Version = "0.2.0";
 inline constexpr std::uint32_t SdkVersion = 1;
-inline constexpr std::string_view RuntimeLibrary = "libFemaleBody.so";
+inline constexpr std::string_view RuntimeLibrary = "libGenderMod.so";
 
 }

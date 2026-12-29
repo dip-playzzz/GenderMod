@@ -1,10 +1,10 @@
 #include "core/Runtime.hpp"
 #include <pl/Mod.hpp>
 
-class FemaleBodyMod {
+class GenderModMod {
 public:
-    static FemaleBodyMod& instance() {
-        static FemaleBodyMod mod;
+    static GenderModMod& instance() {
+        static GenderModMod mod;
         return mod;
     }
 
@@ -14,4 +14,4 @@ public:
     bool unload(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().unload(context); }
 };
 
-PL_REGISTER_MOD(FemaleBodyMod, FemaleBodyMod::instance())
+PL_REGISTER_MOD(GenderModMod, GenderModMod::instance())

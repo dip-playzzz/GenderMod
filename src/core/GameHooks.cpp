@@ -1,15 +1,20 @@
 #include "GameHooks.hpp"
 #include <bedrocktools/Version.hpp>
 
+#include "core/Diag.hpp"
 #include "core/memory/Hooks.hpp"
+#include "core/TerrainBuild.hpp"
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/offsets/Core.hpp>
 #include <bedrocktools/sdk/offsets/UI.hpp>
+#include <bedrocktools/sdk/Memory.hpp>
 #include <EGL/egl.h>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <link.h>
 #include <mutex>
 #include <string>
 
@@ -18,21 +23,20 @@ namespace {
 using namespace bedrocktools::events;
 using bedrocktools::memory::SignatureId;
 
-struct InteractionResultValue {
-    std::uint8_t value;
-};
+using ItemUseResult = std::uint64_t;
+using ItemUseOnResult = std::uint32_t;
 
 using VersionStringFn = std::string(*)(void*);
 using NormalTickFn = void(*)(void*);
 using StartDestroyBlockFn = bool(*)(void*, const void*, std::uint8_t, bool*);
 using StopDestroyBlockFn = void(*)(void*, const void*);
 using StartBuildBlockFn = void(*)(void*, const void*, std::uint8_t, std::uint32_t);
-using UseItemFn = bool(*)(void*, void*, std::uint32_t);
+using UseItemFn = ItemUseResult(*)(void*, void*, std::uint32_t);
 using UseItemAsAttackFn = bool(*)(void*, void*, const void*, std::uint32_t);
-using UseItemOnFn = InteractionResultValue(*)(void*, void*, const void*, std::uint8_t, const void*, std::uint32_t, const void*, bool);
+using UseItemOnFn = ItemUseOnResult(*)(void*, void*, const void*, std::uint8_t, const void*, std::uint32_t, const void*, bool);
 using InteractFn = bool(*)(void*, void*, const void*, std::uint32_t);
 using AttackFn = bool(*)(void*, void*, bool, const void*);
-using ClientInstanceUpdateFn = void*(*)(void*, bool);
+using ClientInstanceUpdateFn = bool(*)(void*, bool, bool);
 using ContainerSlotSelectedFn = std::uint32_t(*)(void*, const std::string&, int);
 using ScreenFn = void*(*)(void*, void*, void*, void*, void*, void*, void*, void*);
 using EglSwapBuffersFn = EGLBoolean(*)(EGLDisplay, EGLSurface);
@@ -54,6 +58,7 @@ InteractFn gameModeInteractOriginal = nullptr;
 InteractFn survivalModeInteractOriginal = nullptr;
 AttackFn gameModeAttackOriginal = nullptr;
 ClientInstanceUpdateFn clientUpdateOriginal = nullptr;
+ClientInstanceUpdateFn* clientUpdateSlot = nullptr;
 ContainerSlotSelectedFn containerSlotSelectedOriginal = nullptr;
 ScreenFn containerOpenOriginal = nullptr;
 ScreenFn containerCloseOriginal = nullptr;
@@ -99,12 +104,12 @@ private:
     bool mOuter;
 };
 
-bool interactionSucceeded(InteractionResultValue result) {
-    return (result.value & 1u) != 0;
+bool interactionSucceeded(ItemUseResult result) {
+    return (result & 1u) != 0;
 }
 
-bool interactionSwings(InteractionResultValue result) {
-    return (result.value & 2u) != 0;
+bool interactionSwings(ItemUseOnResult result) {
+    return (result & 2u) != 0;
 }
 
 bool itemStackHasItem(const void* itemStack) {
@@ -117,11 +122,10 @@ bool itemStackHasItem(const void* itemStack) {
 
 AttackKind attackKindFor(void* gameMode) {
     if (!gameMode) return AttackKind::GameMode;
-    const auto survivalAttack = bedrocktools::memory::resolve(SignatureId::SurvivalModeAttack);
-    if (!survivalAttack) return AttackKind::GameMode;
-    auto** vtable = *reinterpret_cast<void***>(gameMode);
-    if (!vtable) return AttackKind::GameMode;
-    return reinterpret_cast<std::uintptr_t>(vtable[16]) == survivalAttack ? AttackKind::SurvivalMode : AttackKind::GameMode;
+    const auto code = bedrocktools::memory::resolve(SignatureId::SurvivalModeType);
+    const auto type = bedrocktools::sdk::resolveArm64Address(code);
+    return type && *reinterpret_cast<const std::uintptr_t*>(gameMode) == type
+        ? AttackKind::SurvivalMode : AttackKind::GameMode;
 }
 
 std::string versionDetour(void* self) {
@@ -172,17 +176,17 @@ void survivalModeStartBuildBlockDetour(void* gameMode, const void* position, std
     scope.publish(GameModeAction::StartBuildBlock);
 }
 
-bool gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
+ItemUseResult gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
-    const bool result = gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, interactionMode) : false;
-    scope.publish(GameModeAction::UseItem, true, result);
+    const auto result = gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, interactionMode) : ItemUseResult{};
+    scope.publish(GameModeAction::UseItem, true, interactionSucceeded(result));
     return result;
 }
 
-bool survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
+ItemUseResult survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
-    const bool result = survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, interactionMode) : false;
-    scope.publish(GameModeAction::UseItem, true, result);
+    const auto result = survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, interactionMode) : ItemUseResult{};
+    scope.publish(GameModeAction::UseItem, true, interactionSucceeded(result));
     return result;
 }
 
@@ -200,16 +204,16 @@ bool survivalModeUseItemAsAttackDetour(void* gameMode, void* item, const void* d
     return result;
 }
 
-InteractionResultValue gameModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
+ItemUseOnResult gameModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
-    const auto result = gameModeUseItemOnOriginal ? gameModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : InteractionResultValue{};
+    const auto result = gameModeUseItemOnOriginal ? gameModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : ItemUseOnResult{};
     if (firstEvent && (interactionSucceeded(result) || (interactionSwings(result) && itemStackHasItem(item)))) scope.publish(GameModeAction::UseItemOn);
     return result;
 }
 
-InteractionResultValue survivalModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
+ItemUseOnResult survivalModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
-    const auto result = survivalModeUseItemOnOriginal ? survivalModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : InteractionResultValue{};
+    const auto result = survivalModeUseItemOnOriginal ? survivalModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : ItemUseOnResult{};
     if (firstEvent && (interactionSucceeded(result) || (interactionSwings(result) && itemStackHasItem(item)))) scope.publish(GameModeAction::UseItemOn);
     return result;
 }
@@ -239,12 +243,65 @@ bool gameModeAttackDetour(void* gameMode, void* target, bool playPredictiveSound
     return gameModeAttackOriginal ? gameModeAttackOriginal(gameMode, target, playPredictiveSound, hitPosition) : false;
 }
 
-void* clientUpdateDetour(void* clientInstance, bool value) {
+bool clientUpdateDetour(void* clientInstance, bool first, bool second) {
     if (clientInstance) currentClientInstance.store(clientInstance, std::memory_order_release);
-    void* result = clientUpdateOriginal ? clientUpdateOriginal(clientInstance, value) : nullptr;
+    const bool result = clientUpdateOriginal(clientInstance, first, second);
     ClientInstanceUpdateEvent event{reinterpret_cast<bedrocktools::sdk::ClientInstance*>(clientInstance)};
     bus().publish(event);
+    terrain::flushRebuild(event.clientInstance);
     return result;
+}
+
+bool replaceClientUpdateSlot(ClientInstanceUpdateFn* slot, ClientInstanceUpdateFn expected,
+                             ClientInstanceUpdateFn replacement) {
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(slot);
+    const auto page = address - address % static_cast<std::uintptr_t>(pageSize);
+    auto* mapping = reinterpret_cast<void*>(page);
+    if (mprotect(mapping, pageSize, PROT_READ | PROT_WRITE) != 0) return false;
+    const bool changed = __atomic_compare_exchange_n(slot, &expected, replacement, false,
+                                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (mprotect(mapping, pageSize, PROT_READ) == 0) return changed;
+    if (changed) {
+        __atomic_compare_exchange_n(slot, &replacement, expected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    mprotect(mapping, pageSize, PROT_READ);
+    return false;
+}
+
+bool hookClientUpdate() {
+    if (clientUpdateSlot) return true;
+    const auto vtable = sdk::resolveArm64Address(memory::resolve(SignatureId::ClientInstanceVtableAddress));
+    const auto address = memory::resolve(SignatureId::ClientInstanceUpdate);
+    if (!vtable || !address) return false;
+    const auto slotAddress = vtable + sdk::offsets::ClientInstance::UpdateSlot * sizeof(ClientInstanceUpdateFn);
+    Dl_info game{};
+    if (!dladdr(reinterpret_cast<const void*>(address), &game)) return false;
+    std::array binding{reinterpret_cast<std::uintptr_t>(game.dli_fbase), slotAddress};
+    const bool inRelro = dl_iterate_phdr([](dl_phdr_info* info, std::size_t, void* data) {
+        const auto& [base, slot] = *static_cast<const decltype(binding)*>(data);
+        if (info->dlpi_addr != base) return 0;
+        for (std::size_t index = 0; index < info->dlpi_phnum; ++index) {
+            const auto& header = info->dlpi_phdr[index];
+            const auto start = base + header.p_vaddr;
+            if (header.p_type == PT_GNU_RELRO && header.p_memsz >= sizeof(ClientInstanceUpdateFn) &&
+                slot >= start && slot - start <= header.p_memsz - sizeof(ClientInstanceUpdateFn)) return 1;
+        }
+        return 0;
+    }, &binding) != 0;
+    if (!inRelro || slotAddress % alignof(ClientInstanceUpdateFn)) return false;
+    auto* slot = reinterpret_cast<ClientInstanceUpdateFn*>(slotAddress);
+    clientUpdateOriginal = reinterpret_cast<ClientInstanceUpdateFn>(address);
+    if (!replaceClientUpdateSlot(slot, clientUpdateOriginal, clientUpdateDetour)) return false;
+    clientUpdateSlot = slot;
+    return true;
+}
+
+void unhookClientUpdate() {
+    if (clientUpdateSlot && replaceClientUpdateSlot(clientUpdateSlot, clientUpdateDetour, clientUpdateOriginal)) {
+        clientUpdateSlot = nullptr;
+    }
 }
 
 std::uint32_t containerSlotSelectedDetour(void* controller, const std::string& collectionName, int index) {
@@ -308,40 +365,47 @@ bool hookEgl() {
 bool install() {
     std::lock_guard lock(installMutex);
     if (installed) return true;
-    hookSignature(SignatureId::VersionString, reinterpret_cast<void*>(versionDetour), &versionOriginal);
-    hookSignature(SignatureId::NormalTick, reinterpret_cast<void*>(tickDetour), &tickOriginal);
-    hookSignature(SignatureId::GameModeStartDestroyBlock, reinterpret_cast<void*>(gameModeStartDestroyBlockDetour), &gameModeStartDestroyBlockOriginal);
-    hookSignature(SignatureId::SurvivalModeStartDestroyBlock, reinterpret_cast<void*>(survivalModeStartDestroyBlockDetour), &survivalModeStartDestroyBlockOriginal);
-    hookSignature(SignatureId::GameModeStopDestroyBlock, reinterpret_cast<void*>(gameModeStopDestroyBlockDetour), &gameModeStopDestroyBlockOriginal);
-    hookSignature(SignatureId::GameModeStartBuildBlock, reinterpret_cast<void*>(gameModeStartBuildBlockDetour), &gameModeStartBuildBlockOriginal);
-    hookSignature(SignatureId::SurvivalModeStartBuildBlock, reinterpret_cast<void*>(survivalModeStartBuildBlockDetour), &survivalModeStartBuildBlockOriginal);
-    hookSignature(SignatureId::GameModeUseItem, reinterpret_cast<void*>(gameModeUseItemDetour), &gameModeUseItemOriginal);
-    hookSignature(SignatureId::SurvivalModeUseItem, reinterpret_cast<void*>(survivalModeUseItemDetour), &survivalModeUseItemOriginal);
-    hookSignature(SignatureId::GameModeUseItemAsAttack, reinterpret_cast<void*>(gameModeUseItemAsAttackDetour), &gameModeUseItemAsAttackOriginal);
-    hookSignature(SignatureId::SurvivalModeUseItemAsAttack, reinterpret_cast<void*>(survivalModeUseItemAsAttackDetour), &survivalModeUseItemAsAttackOriginal);
-    hookSignature(SignatureId::GameModeUseItemOn, reinterpret_cast<void*>(gameModeUseItemOnDetour), &gameModeUseItemOnOriginal);
-    hookSignature(SignatureId::SurvivalModeUseItemOn, reinterpret_cast<void*>(survivalModeUseItemOnDetour), &survivalModeUseItemOnOriginal);
-    hookSignature(SignatureId::GameModeInteract, reinterpret_cast<void*>(gameModeInteractDetour), &gameModeInteractOriginal);
-    hookSignature(SignatureId::SurvivalModeInteract, reinterpret_cast<void*>(survivalModeInteractDetour), &survivalModeInteractOriginal);
-    hookSignature(SignatureId::GameModeAttackInternal, reinterpret_cast<void*>(gameModeAttackDetour), &gameModeAttackOriginal);
-    hookSignature(SignatureId::ClientInstanceUpdate, reinterpret_cast<void*>(clientUpdateDetour), &clientUpdateOriginal);
-    hookSignature(SignatureId::ContainerScreenControllerOpen, reinterpret_cast<void*>(containerOpenDetour), &containerOpenOriginal);
-    hookSignature(SignatureId::ContainerScreenControllerDtor, reinterpret_cast<void*>(containerCloseDetour), &containerCloseOriginal);
-    hookSignature(SignatureId::ChatScreenOpen, reinterpret_cast<void*>(chatOpenDetour), &chatOpenOriginal);
-    hookSignature(SignatureId::ChatScreenDtor, reinterpret_cast<void*>(chatCloseDetour), &chatCloseOriginal);
-    hookSignature(SignatureId::ContainerScreenControllerOnContainerSlotSelected, reinterpret_cast<void*>(containerSlotSelectedDetour), &containerSlotSelectedOriginal);
-    hookEgl();
-    installed = tickOriginal != nullptr && clientUpdateOriginal != nullptr;
+
+    // The two hooks below are required: without them no events are published and the
+    // mod cannot do anything, so a failure here aborts the whole startup (and is logged).
+    if (!tickOriginal) {
+        const auto address = bedrocktools::memory::resolve(SignatureId::NormalTick);
+        const bool ok = hookSignature(SignatureId::NormalTick, reinterpret_cast<void*>(tickDetour), &tickOriginal);
+        gendermod::diag::log("hook NormalTick (local player tick, REQUIRED): %s (address %p)", ok ? "ok" : "FAILED", reinterpret_cast<void*>(address));
+        if (!ok) return false;
+    }
+    bool clientHooked = hookClientUpdate();
+    if (clientHooked) {
+        gendermod::diag::log("hook ClientInstance update (REQUIRED): ok (vtable slot)");
+    } else {
+        const auto address = bedrocktools::memory::resolve(SignatureId::ClientInstanceUpdate);
+        clientHooked = hookSignature(SignatureId::ClientInstanceUpdate, reinterpret_cast<void*>(clientUpdateDetour), &clientUpdateOriginal);
+        gendermod::diag::log("hook ClientInstance update (REQUIRED): %s (inline, address %p)", clientHooked ? "ok" : "FAILED", reinterpret_cast<void*>(address));
+    }
+    if (!clientHooked) return false;
+
+    // Optional: replaces the version label on the title screen with "GenderMod vX by Y - <game version>".
+    // If you see that label in game, the mod is loaded and hooked.
+    const bool versionOk = hookSignature(SignatureId::VersionString, reinterpret_cast<void*>(versionDetour), &versionOriginal);
+    gendermod::diag::log("hook VersionString (title-screen label): %s", versionOk ? "ok" : "not available");
+
+    // Optional: frame events (needed for per-frame module callbacks; rendering uses its own hook).
+    const bool eglOk = hookEgl();
+    gendermod::diag::log("hook eglSwapBuffers (frame events): %s", eglOk ? "ok" : "FAILED");
+
+    installed = true;
     return installed;
 }
 
 void uninstall() {
     std::lock_guard lock(installMutex);
+    unhookClientUpdate();
     for (std::size_t i = 0; i < handleCount; ++i) {
         if (handles[i]) bedrocktools::hooks::remove(handles[i]);
         handles[i] = nullptr;
     }
     handleCount = 0;
+    tickOriginal = nullptr;
     installed = false;
     currentClientInstance.store(nullptr, std::memory_order_release);
 }

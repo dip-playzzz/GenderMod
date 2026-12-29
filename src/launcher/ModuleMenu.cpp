@@ -1,4 +1,5 @@
 #include "ModuleMenu.hpp"
+#include "core/Diag.hpp"
 #include "modules/ModuleRegistry.hpp"
 #include "core/Runtime.hpp"
 #include "config/ConfigManager.hpp"
@@ -154,7 +155,9 @@ void registerModulesWithLauncher() {
                 } else {
                     int minVal = 0;
                     int maxVal = 200;
-                    if (kLower.find("cps") != std::string::npos) {
+                    if (kLower == "delayseconds" || kLower == "requeuedelayseconds") {
+                        maxVal = 10;
+                    } else if (kLower.find("cps") != std::string::npos) {
                         minVal = 1;
                         maxVal = 30;
                     } else if (kLower.find("time") != std::string::npos) {
@@ -174,9 +177,9 @@ void registerModulesWithLauncher() {
                 float minVal = 0.0f;
                 float maxVal = 100.0f;
 
-                if (mod->name == "Motion Blur" && kLower == "intensity") {
+                if (std::string_view(mod->name) == "Motion Blur" && kLower == "intensity") {
                     maxVal = 5.0f;
-                } else if (mod->name == "Motion Blur" && kLower == "opacity") {
+                } else if (std::string_view(mod->name) == "Motion Blur" && kLower == "opacity") {
                     maxVal = 2.0f;
                 } else if (kLower.find("opacity") != std::string::npos ||
                     kLower.find("color") != std::string::npos ||
@@ -260,10 +263,12 @@ void registerModulesWithLauncher() {
             builder.config(entry.key, entry.displayName, entry.type, entry.default_value, entry.min_value, entry.max_value, entry.depends_on);
         }
 
-        if (builder.registerModule()) {
+        const bool registered = builder.registerModule();
+        gendermod::diag::log("menu: registering '%s' (%zu setting(s)): %s", mod->name, configs.size(), registered ? "ok" : "FAILED");
+        if (registered) {
             mod->onMenuRegistered();
         } else {
-            pl::log::Logger::getOrCreate("FemaleBody").error("Module registration failed: {}", mod->moduleId);
+            pl::log::Logger::getOrCreate("GenderMod").error("Module registration failed: {}", mod->moduleId);
         }
     }
 }

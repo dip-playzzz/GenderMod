@@ -1,5 +1,5 @@
 #include "ModuleRegistry.hpp"
-#include "visual/femalebody.hpp"
+#include "visual/gendermod.hpp"
 
 ModuleRegistry& ModuleRegistry::get() {
     static ModuleRegistry registry;
@@ -42,5 +42,5 @@ bool ModuleRegistry::keybindBlocked() const {
 void registerAllModules() {
     auto& registry = ModuleRegistry::get();
     if (!registry.modules().empty()) return;
-    registry.emplace<FemaleBodyModule>();
+    registry.emplace<GenderModModule>();
 }
